@@ -20,8 +20,10 @@ uint64 sys_fork(void) { return fork(); }
 
 uint64 sys_wait(void) {
   uint64 p;
+  int nonblock;
   if (argaddr(0, &p) < 0) return -1;
-  return wait(p);
+  if (argint(1, &nonblock) < 0) return -1;
+  return wait(p, nonblock);
 }
 
 uint64 sys_sbrk(void) {
@@ -79,5 +81,50 @@ uint64 sys_rename(void) {
   struct proc *p = myproc();
   memmove(p->name, name, len);
   p->name[len] = '\0';
+  return 0;
+}
+
+uint64 sys_yield(void) {
+  struct proc *p = myproc();
+  
+  // 打印当前进程上下文保存的地址区间
+  uint64 context_start = (uint64)&p->context;
+  uint64 context_end = context_start + sizeof(struct context);
+  printf("Save the context of the process to the memory region from address %p to %p\n", 
+         (void*)context_start, (void*)context_end);
+  
+  // 打印用户态陷入内核态时PC的值
+  printf("Current running process pid is %d and user pc is %p\n", 
+         p->pid, (void*)p->trapframe->epc);
+  
+  // 从当前进程开始环形遍历全局进程表，找到下一个RUNNABLE进程
+  struct proc *next_proc = 0;
+  struct proc *start_proc = p;
+  struct proc *iter = p + 1;
+  
+  // 环形遍历进程表
+  for (int i = 0; i < NPROC; i++) {
+    if (iter >= &proc[NPROC]) {
+      iter = proc;  // 回到进程表开头
+    }
+    if (iter == start_proc) {
+      break;  // 已经遍历一圈
+    }
+    
+    acquire(&iter->lock);
+    if (iter->state == RUNNABLE) {
+      next_proc = iter;
+      printf("Next runnable process pid is %d and user pc is %p\n", 
+             next_proc->pid, (void*)next_proc->trapframe->epc);
+      release(&iter->lock);
+      break;
+    }
+    release(&iter->lock);
+    iter++;
+  }
+  
+  // 调用yield函数挂起当前进程
+  yield();
+  
   return 0;
 }

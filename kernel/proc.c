@@ -299,6 +299,19 @@ void exit(int status) {
 
   if (p == initproc) panic("init exiting");
 
+  // 状态字符串数组
+  static char *states[] = {
+      [UNUSED] "unused", [SLEEPING] "sleep", [RUNNABLE] "runble", [RUNNING] "run", [ZOMBIE] "zombie"};
+  
+  // 打印父进程信息
+  char *state_str;
+  if (p->parent->state >= 0 && p->parent->state < NELEM(states) && states[p->parent->state])
+    state_str = states[p->parent->state];
+  else
+    state_str = "???";
+  exit_info("proc %d exit, parent pid %d, name %s, state %s\n", 
+            p->pid, p->parent->pid, p->parent->name, state_str);
+
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
     if (p->ofile[fd]) {
@@ -338,6 +351,22 @@ void exit(int status) {
 
   acquire(&p->lock);
 
+  // 在reparent之前打印子进程信息
+  int child_index = 0;
+  struct proc *pp;
+  for (pp = proc; pp < &proc[NPROC]; pp++) {
+    if (pp->parent == p) {
+      char *child_state_str;
+      if (pp->state >= 0 && pp->state < NELEM(states) && states[pp->state])
+        child_state_str = states[pp->state];
+      else
+        child_state_str = "???";
+      exit_info("proc %d exit, child %d, pid %d, name %s, state %s\n", 
+                p->pid, child_index, pp->pid, pp->name, child_state_str);
+      child_index++;
+    }
+  }
+
   // Give any children to init.
   reparent(p);
 
@@ -356,7 +385,7 @@ void exit(int status) {
 
 // Wait for a child process to exit and return its pid.
 // Return -1 if this process has no children.
-int wait(uint64 addr) {
+int wait(uint64 addr, int nonblock) {
   struct proc *np;
   int havekids, pid;
   struct proc *p = myproc();
@@ -396,6 +425,12 @@ int wait(uint64 addr) {
 
     // No point waiting if we don't have any children.
     if (!havekids || p->killed) {
+      release(&p->lock);
+      return -1;
+    }
+
+    // If nonblock is set, return immediately without waiting
+    if (nonblock) {
       release(&p->lock);
       return -1;
     }
