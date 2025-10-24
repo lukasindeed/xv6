@@ -23,33 +23,47 @@
 #include "fs.h"
 #include "buf.h"
 
-struct {
-  struct spinlock lock;
-  struct buf buf[NBUF];
+#define NBUCKETS 13
 
-  // Linked list of all buffers, through prev/next.
-  // Sorted by how recently the buffer was used.
-  // head.next is most recent, head.prev is least.
-  struct buf head;
+struct {
+  struct spinlock lock[NBUCKETS];
+  struct buf buf[NBUF];
+  struct buf hashbucket[NBUCKETS]; // one list head per hash bucket
 } bcache;
 
 void
 binit(void)
 {
   struct buf *b;
+  char name[16];
 
-  initlock(&bcache.lock, "bcache");
-
-  // Create linked list of buffers
-  bcache.head.prev = &bcache.head;
-  bcache.head.next = &bcache.head;
-  for(b = bcache.buf; b < bcache.buf+NBUF; b++){
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
-    initsleeplock(&b->lock, "buffer");
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
+  // Initialize locks for each hash bucket
+  for(int i = 0; i < NBUCKETS; i++){
+    snprintf(name, sizeof(name), "bcache%d", i);
+    initlock(&bcache.lock[i], name);
+    // Initialize hash bucket list heads
+    bcache.hashbucket[i].prev = &bcache.hashbucket[i];
+    bcache.hashbucket[i].next = &bcache.hashbucket[i];
   }
+
+  // Initialize all buffers and put them in a free list.
+  // We use hashbucket[0] as the free list (though we could use a separate list).
+  for(b = bcache.buf; b < bcache.buf+NBUF; b++){
+    b->next = bcache.hashbucket[0].next;
+    b->prev = &bcache.hashbucket[0];
+    initsleeplock(&b->lock, "buffer");
+    bcache.hashbucket[0].next->prev = b;
+    bcache.hashbucket[0].next = b;
+    b->blockno = 0;
+    b->dev = 0;
+    b->refcnt = 0;
+  }
+}
+
+static uint
+hash(uint blockno)
+{
+  return blockno % NBUCKETS;
 }
 
 // Look through buffer cache for block on device dev.
@@ -59,33 +73,84 @@ static struct buf*
 bget(uint dev, uint blockno)
 {
   struct buf *b;
+  uint hash_idx = hash(blockno);
 
-  acquire(&bcache.lock);
+  acquire(&bcache.lock[hash_idx]);
 
-  // Is the block already cached?
-  for(b = bcache.head.next; b != &bcache.head; b = b->next){
+  // Is the block already cached in this hash bucket?
+  for(b = bcache.hashbucket[hash_idx].next; b != &bcache.hashbucket[hash_idx]; b = b->next){
     if(b->dev == dev && b->blockno == blockno){
       b->refcnt++;
-      release(&bcache.lock);
+      release(&bcache.lock[hash_idx]);
       acquiresleep(&b->lock);
       return b;
     }
   }
 
-  // Not cached.
-  // Recycle the least recently used (LRU) unused buffer.
-  for(b = bcache.head.prev; b != &bcache.head; b = b->prev){
+  // Not cached. Need to find an unused buffer.
+  // First, try to find a free buffer in the same hash bucket.
+  struct buf *free_buf = 0;
+  for(b = bcache.hashbucket[hash_idx].prev; b != &bcache.hashbucket[hash_idx]; b = b->prev){
     if(b->refcnt == 0) {
-      b->dev = dev;
-      b->blockno = blockno;
-      b->valid = 0;
-      b->refcnt = 1;
-      release(&bcache.lock);
-      acquiresleep(&b->lock);
-      return b;
+      free_buf = b;
+      free_buf->next->prev = free_buf->prev;
+      free_buf->prev->next = free_buf->next;
+      break;
     }
   }
-  panic("bget: no buffers");
+  
+  // If no free buffer in this bucket, steal from another bucket.
+  // To avoid deadlock, always acquire locks in a consistent order (increasing bucket index).
+  if(!free_buf) {
+    release(&bcache.lock[hash_idx]);
+    
+    // Search other buckets for a free buffer
+    // Must acquire locks in increasing order to prevent deadlock
+    for(int i = 0; i < NBUCKETS; i++){
+      if(i == hash_idx) continue;
+      
+      acquire(&bcache.lock[i]);
+      for(b = bcache.hashbucket[i].prev; b != &bcache.hashbucket[i]; b = b->prev){
+        if(b->refcnt == 0) {
+          free_buf = b;
+          free_buf->next->prev = free_buf->prev;
+          free_buf->prev->next = free_buf->next;
+          release(&bcache.lock[i]);
+          goto found_free;
+        }
+      }
+      release(&bcache.lock[i]);
+    }
+    
+    // No free buffer found
+    panic("bget: no buffers");
+    
+found_free:
+    // Re-acquire the hash bucket lock for the target block
+    acquire(&bcache.lock[hash_idx]);
+  }
+  
+  // At this point we hold bcache.lock[hash_idx] and have a free_buf
+  if(!free_buf) {
+    release(&bcache.lock[hash_idx]);
+    panic("bget: no buffers");
+  }
+  
+  // Reuse the buffer for the new block
+  free_buf->dev = dev;
+  free_buf->blockno = blockno;
+  free_buf->valid = 0;
+  free_buf->refcnt = 1;
+  
+  // Insert into the hash bucket for this blockno
+  free_buf->next = bcache.hashbucket[hash_idx].next;
+  free_buf->prev = &bcache.hashbucket[hash_idx];
+  bcache.hashbucket[hash_idx].next->prev = free_buf;
+  bcache.hashbucket[hash_idx].next = free_buf;
+  
+  release(&bcache.lock[hash_idx]);
+  acquiresleep(&free_buf->lock);
+  return free_buf;
 }
 
 // Return a locked buf with the contents of the indicated block.
@@ -112,7 +177,6 @@ bwrite(struct buf *b)
 }
 
 // Release a locked buffer.
-// Move to the head of the most-recently-used list.
 void
 brelse(struct buf *b)
 {
@@ -121,33 +185,28 @@ brelse(struct buf *b)
 
   releasesleep(&b->lock);
 
-  acquire(&bcache.lock);
+  uint hash_idx = hash(b->blockno);
+  acquire(&bcache.lock[hash_idx]);
   b->refcnt--;
-  if (b->refcnt == 0) {
-    // no one is waiting for it.
-    b->next->prev = b->prev;
-    b->prev->next = b->next;
-    b->next = bcache.head.next;
-    b->prev = &bcache.head;
-    bcache.head.next->prev = b;
-    bcache.head.next = b;
-  }
-  
-  release(&bcache.lock);
+  // Note: we no longer maintain LRU order within the hash bucket.
+  // Buffers are simply kept in the bucket; unused ones (refcnt==0) can be reused.
+  release(&bcache.lock[hash_idx]);
 }
 
 void
 bpin(struct buf *b) {
-  acquire(&bcache.lock);
+  uint hash_idx = hash(b->blockno);
+  acquire(&bcache.lock[hash_idx]);
   b->refcnt++;
-  release(&bcache.lock);
+  release(&bcache.lock[hash_idx]);
 }
 
 void
 bunpin(struct buf *b) {
-  acquire(&bcache.lock);
+  uint hash_idx = hash(b->blockno);
+  acquire(&bcache.lock[hash_idx]);
   b->refcnt--;
-  release(&bcache.lock);
+  release(&bcache.lock[hash_idx]);
 }
 
 

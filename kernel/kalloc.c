@@ -18,15 +18,23 @@ struct run {
   struct run *next;
 };
 
-struct {
+struct kmem {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+};
+
+struct kmem kmems[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  char name[16];
+  for(int i = 0; i < NCPU; i++){
+    // lock name must start with "kmem"
+    snprintf(name, sizeof(name), "kmem%d", i);
+    initlock(&kmems[i].lock, name);
+    kmems[i].freelist = 0;
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -35,8 +43,20 @@ freerange(void *pa_start, void *pa_end)
 {
   char *p;
   p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  // Distribute free pages across per-CPU freelists to reduce contention.
+  // Use round-robin across all NCPU kmems.
+  int cpu = 0;
+  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE){
+    // Directly insert into kmems[cpu] freelist without using kfree to avoid
+    // unnecessary push_off/pop_off (we are in boot single-threaded context).
+    struct run *r = (struct run*)p;
+    memset(p, 1, PGSIZE);
+    acquire(&kmems[cpu].lock);
+    r->next = kmems[cpu].freelist;
+    kmems[cpu].freelist = r;
+    release(&kmems[cpu].lock);
+    cpu = (cpu + 1) % NCPU;
+  }
 }
 
 // Free the page of physical memory pointed at by v,
@@ -56,10 +76,14 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // Put freed page onto current CPU's freelist.
+  push_off();
+  int id = cpuid();
+  acquire(&kmems[id].lock);
+  r->next = kmems[id].freelist;
+  kmems[id].freelist = r;
+  release(&kmems[id].lock);
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -68,13 +92,38 @@ kfree(void *pa)
 void *
 kalloc(void)
 {
-  struct run *r;
+  struct run *r = 0;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  // Prefer current CPU's freelist, then try to steal from others.
+  push_off();
+  int id = cpuid();
+
+  // Try current cpu first
+  acquire(&kmems[id].lock);
+  if(kmems[id].freelist){
+    r = kmems[id].freelist;
+    kmems[id].freelist = r->next;
+    release(&kmems[id].lock);
+    pop_off();
+    if(r)
+      memset((char*)r, 5, PGSIZE);
+    return (void*)r;
+  }
+  release(&kmems[id].lock);
+
+  // Try steal from other cpus
+  for(int i = 0; i < NCPU; i++){
+    if(i == id) continue;
+    acquire(&kmems[i].lock);
+    if(kmems[i].freelist){
+      r = kmems[i].freelist;
+      kmems[i].freelist = r->next;
+      release(&kmems[i].lock);
+      break;
+    }
+    release(&kmems[i].lock);
+  }
+  pop_off();
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
