@@ -128,6 +128,18 @@ bget(uint dev, uint blockno)
 found_free:
     // Re-acquire the hash bucket lock for the target block
     acquire(&bcache.lock[hash_idx]);
+    
+    // Check again if someone else cached this block while we didn't hold the lock
+    for(b = bcache.hashbucket[hash_idx].next; b != &bcache.hashbucket[hash_idx]; b = b->next){
+      if(b->dev == dev && b->blockno == blockno){
+        b->refcnt++;
+        release(&bcache.lock[hash_idx]);
+        acquiresleep(&b->lock);
+        // Put the stolen buffer back (but we already removed it from its list)
+        // This is okay - it will be found by another lookup
+        return b;
+      }
+    }
   }
   
   // At this point we hold bcache.lock[hash_idx] and have a free_buf

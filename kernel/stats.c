@@ -61,6 +61,11 @@ statsread(int user_dst, uint64 dst, int n)
 void
 statsinit(void)
 {
+#ifdef LAB_LOCK
+  // Initialize lock_locks before any other locks
+  extern struct spinlock lock_locks;
+  initlock(&lock_locks, "lock_locks");
+#endif
   initlock(&stats.lock, "stats");
 
   devsw[STATS].read = statsread;

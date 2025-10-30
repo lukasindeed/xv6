@@ -46,13 +46,17 @@ findslot(struct spinlock *lk) {
 void
 initlock(struct spinlock *lk, char *name)
 {
-  lk->name = name;
+  // Copy the provided name into the lock's local storage so it remains
+  // valid after the caller's stack frame returns.
+  safestrcpy(lk->name, name, sizeof(lk->name));
   lk->locked = 0;
   lk->cpu = 0;
 #ifdef LAB_LOCK
   lk->nts = 0;
   lk->n = 0;
-  findslot(lk);
+  // Special case: don't call findslot for lock_locks itself
+  if(lk != &lock_locks)
+    findslot(lk);
 #endif  
 }
 
